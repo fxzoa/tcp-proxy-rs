@@ -93,6 +93,18 @@ pub struct Guard {
     dial_timeout: Duration,
 }
 
+/// `dur` がゼロ以外の場合のみタイムアウトを適用する。タイムアウト超過時は `None`。
+pub async fn with_optional_timeout<F, T>(dur: Duration, fut: F) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if dur.is_zero() {
+        Some(fut.await)
+    } else {
+        timeout(dur, fut).await.ok()
+    }
+}
+
 impl Guard {
     pub fn new(allow_private: bool, dial_timeout: Duration) -> Self {
         Self {
@@ -106,15 +118,10 @@ impl Guard {
         let addrs: Vec<IpAddr> = if let Ok(ip) = trimmed.parse::<IpAddr>() {
             vec![ip]
         } else {
-            let lookup = lookup_host((trimmed, 0));
-            let resolved = if !self.dial_timeout.is_zero() {
-                timeout(self.dial_timeout, lookup)
-                    .await
-                    .map_err(|_| GuardError::Timeout("DNS lookup timeout".to_owned()))?
-                    .map_err(GuardError::Connect)?
-            } else {
-                lookup.await.map_err(GuardError::Connect)?
-            };
+            let resolved = with_optional_timeout(self.dial_timeout, lookup_host((trimmed, 0)))
+                .await
+                .ok_or_else(|| GuardError::Timeout("DNS lookup timeout".to_owned()))?
+                .map_err(GuardError::Connect)?;
             resolved.map(|sa| sa.ip()).collect()
         };
 
@@ -136,15 +143,10 @@ impl Guard {
                 return Err(GuardError::ForbiddenDestination);
             }
             let addr = SocketAddr::new(ip, port);
-            let fut = TcpStream::connect(addr);
-            let result = if !self.dial_timeout.is_zero() {
-                match timeout(self.dial_timeout, fut).await {
-                    Ok(res) => res.map_err(GuardError::Connect),
-                    Err(_) => Err(GuardError::Timeout("connect timeout".to_owned())),
-                }
-            } else {
-                fut.await.map_err(GuardError::Connect)
-            };
+            let result = with_optional_timeout(self.dial_timeout, TcpStream::connect(addr))
+                .await
+                .map(|res| res.map_err(GuardError::Connect))
+                .unwrap_or_else(|| Err(GuardError::Timeout("connect timeout".to_owned())));
             match result {
                 Ok(stream) => {
                     let _ = stream.set_nodelay(true);

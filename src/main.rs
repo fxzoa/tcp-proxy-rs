@@ -16,22 +16,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> u8 {
-    let init_log = Logger::new_std(Level::Info);
-
-    if let Err(err) = load_dotenv(".env") {
-        init_log.error(format!("設定エラー: .env の読み込みに失敗しました: {err}"));
+    let Some((cfg, log)) = init_config_and_logger() else {
         return 1;
-    }
-
-    let cfg = match Config::load(|name| std::env::var(name).ok()) {
-        Ok(c) => c,
-        Err(err) => {
-            init_log.error(format!("設定エラー: {err}"));
-            return 1;
-        }
     };
 
-    let log = Logger::new_std(cfg.log_level);
     let ctx = ProxyContext {
         guard: Guard::new(cfg.allow_private_destinations, cfg.outbound_timeout),
         client_filter: cfg.client_filter.clone(),
@@ -42,23 +30,65 @@ async fn run() -> u8 {
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let Some(handles) = spawn_listeners(&cfg, &ctx, &shutdown_rx, &log).await else {
+        return 1;
+    };
+
+    print_banner(&cfg);
+    if cfg.allow_private_destinations {
+        log.warn("警告: ALLOW_PRIVATE_DESTINATIONS=true のため、プライベート宛先への転送が許可されています。");
+    }
+
+    wait_and_shutdown(handles, shutdown_tx, &ctx, cfg.shutdown_timeout, &log).await
+}
+
+fn init_config_and_logger() -> Option<(Config, Logger)> {
+    let init_log = Logger::new_std(Level::Info);
+
+    if let Err(err) = load_dotenv(".env") {
+        init_log.error(format!("設定エラー: .env の読み込みに失敗しました: {err}"));
+        return None;
+    }
+
+    let cfg = match Config::load(|name| std::env::var(name).ok()) {
+        Ok(c) => c,
+        Err(err) => {
+            init_log.error(format!("設定エラー: {err}"));
+            return None;
+        }
+    };
+
+    let log = Logger::new_std(cfg.log_level);
+    Some((cfg, log))
+}
+
+async fn bind_listener(addr_str: &str, label: &str, log: &Logger) -> Option<TcpListener> {
+    let addr: SocketAddr = match addr_str.parse() {
+        Ok(a) => a,
+        Err(e) => {
+            log.error(format!("{label}待受アドレスが不正です ({addr_str}): {e}"));
+            return None;
+        }
+    };
+    match TcpListener::bind(addr).await {
+        Ok(l) => Some(l),
+        Err(e) => {
+            log.error(format!("{label}待受に失敗しました ({addr}): {e}"));
+            None
+        }
+    }
+}
+
+async fn spawn_listeners(
+    cfg: &Config,
+    ctx: &ProxyContext,
+    shutdown_rx: &watch::Receiver<bool>,
+    log: &Logger,
+) -> Option<Vec<tokio::task::JoinHandle<()>>> {
     let mut handles = Vec::new();
 
     for rule in &cfg.rules {
-        let addr: SocketAddr = match rule.listen.parse() {
-            Ok(a) => a,
-            Err(e) => {
-                log.error(format!("待受アドレスが不正です ({}): {e}", rule.listen));
-                return 1;
-            }
-        };
-        let listener = match TcpListener::bind(addr).await {
-            Ok(l) => l,
-            Err(e) => {
-                log.error(format!("待受に失敗しました ({addr}): {e}"));
-                return 1;
-            }
-        };
+        let listener = bind_listener(&rule.listen, "", log).await?;
         handles.push(tokio::spawn(serve_forward(
             listener,
             rule.target_host.clone(),
@@ -69,41 +99,27 @@ async fn run() -> u8 {
     }
 
     if let Some(sni) = &cfg.sni {
-        let addr: SocketAddr = match sni.listen.parse() {
-            Ok(a) => a,
-            Err(e) => {
-                log.error(format!("SNI 待受アドレスが不正です ({}): {e}", sni.listen));
-                return 1;
-            }
-        };
-        let listener = match TcpListener::bind(addr).await {
-            Ok(l) => l,
-            Err(e) => {
-                log.error(format!("SNI 待受に失敗しました ({addr}): {e}"));
-                return 1;
-            }
-        };
+        let listener = bind_listener(&sni.listen, "SNI ", log).await?;
         let router = SniRouter::new(sni.routes.clone(), sni.default_target.clone());
         handles.push(tokio::spawn(serve_sni(listener, router, ctx.clone(), shutdown_rx.clone())));
     }
 
     if let Some(hport) = cfg.health_port {
-        let haddr: SocketAddr = format_host_port("0.0.0.0", hport).parse().expect("valid health addr");
-        let listener = match TcpListener::bind(haddr).await {
-            Ok(l) => l,
-            Err(e) => {
-                log.error(format!("ヘルスチェック待受に失敗しました ({haddr}): {e}"));
-                return 1;
-            }
-        };
+        let haddr = format_host_port("0.0.0.0", hport);
+        let listener = bind_listener(&haddr, "ヘルスチェック", log).await?;
         handles.push(tokio::spawn(serve_health(listener, ctx.clone(), shutdown_rx.clone())));
     }
 
-    print_banner(&cfg);
-    if cfg.allow_private_destinations {
-        log.warn("警告: ALLOW_PRIVATE_DESTINATIONS=true のため、プライベート宛先への転送が許可されています。");
-    }
+    Some(handles)
+}
 
+async fn wait_and_shutdown(
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    shutdown_tx: watch::Sender<bool>,
+    ctx: &ProxyContext,
+    shutdown_timeout: std::time::Duration,
+    log: &Logger,
+) -> u8 {
     let sig_name = wait_for_shutdown_signal().await;
     log.info(format!(
         "{sig_name} を受信しました。TCP プロキシ (PID: {}) を安全に終了します...",
@@ -116,10 +132,10 @@ async fn run() -> u8 {
         let _ = h.await;
     }
 
-    if !ctx.conns.wait_with_timeout(cfg.shutdown_timeout).await {
+    if !ctx.conns.wait_with_timeout(shutdown_timeout).await {
         log.warn(format!(
             "{}ms 以内に接続が閉じなかったため、強制終了します。",
-            cfg.shutdown_timeout.as_millis()
+            shutdown_timeout.as_millis()
         ));
         ctx.conns.force_close_all();
         return 1;

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,11 +51,17 @@ impl ConnGuard {
     }
 }
 
+impl ConnInner {
+    fn release(&self) {
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.zero_notify.notify_waiters();
+        }
+    }
+}
+
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        if self.inner.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.inner.zero_notify.notify_waiters();
-        }
+        self.inner.release();
     }
 }
 
@@ -91,9 +97,7 @@ impl ConnectionSet {
                 .is_ok()
             {
                 if self.inner.stopped.load(Ordering::Acquire) {
-                    if self.inner.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        self.inner.zero_notify.notify_waiters();
-                    }
+                    self.inner.release();
                     return None;
                 }
                 return Some(ConnGuard {
@@ -145,6 +149,44 @@ pub struct ProxyContext {
     pub started_at: Instant,
 }
 
+/// 接続を受け付け、許可 IP 検証・接続数枠取得を通過したものだけを返す。
+/// シャットダウンシグナル受信時は `None`。
+async fn accept_checked(
+    listener: &TcpListener,
+    ctx: &ProxyContext,
+    tag: &str,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<(TcpStream, std::net::SocketAddr, ConnGuard)> {
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return None;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((client_stream, peer)) => {
+                        if !ctx.client_filter.allow(peer.ip()) {
+                            ctx.logger.warn(format!("[{tag}] 許可されていない接続元を拒否しました: {peer}"));
+                            continue;
+                        }
+                        let Some(conn_guard) = ctx.conns.try_acquire() else {
+                            ctx.logger.warn(format!("[{tag}] 接続数上限または停止処理中のため拒否しました: {peer}"));
+                            continue;
+                        };
+                        return Some((client_stream, peer, conn_guard));
+                    }
+                    Err(e) => {
+                        ctx.logger.error(format!("[{tag}] accept エラー: {e}"));
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 固定宛先フォワードの待受ループ。
 pub async fn serve_forward(
     listener: TcpListener,
@@ -154,52 +196,27 @@ pub async fn serve_forward(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let target_label = format!("{target_host}:{target_port}");
-    loop {
-        tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
+    while let Some((client_stream, peer, conn_guard)) = accept_checked(&listener, &ctx, "TCP", &mut shutdown).await {
+        let ctx_c = ctx.clone();
+        let host_c = target_host.clone();
+        let label_c = target_label.clone();
+        tokio::spawn(async move {
+            let start = Instant::now();
+            let _ = client_stream.set_nodelay(true);
+            let upstream = match ctx_c.guard.connect_tcp(&host_c, target_port).await {
+                Ok(s) => s,
+                Err(e) => {
+                    ctx_c.logger.warn(format!("[TCP] 宛先接続失敗 ({peer} -> {label_c}): {e}"));
+                    return;
                 }
-            }
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((client_stream, peer)) => {
-                        if !ctx.client_filter.allow(peer.ip()) {
-                            ctx.logger.warn(format!("[TCP] 許可されていない接続元を拒否しました: {peer}"));
-                            continue;
-                        }
-                        let Some(conn_guard) = ctx.conns.try_acquire() else {
-                            ctx.logger.warn(format!("[TCP] 接続数上限または停止処理中のため拒否しました: {peer}"));
-                            continue;
-                        };
-                        let ctx_c = ctx.clone();
-                        let host_c = target_host.clone();
-                        let label_c = target_label.clone();
-                        tokio::spawn(async move {
-                            let start = Instant::now();
-                            let _ = client_stream.set_nodelay(true);
-                            let upstream = match ctx_c.guard.connect_tcp(&host_c, target_port).await {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    ctx_c.logger.warn(format!("[TCP] 宛先接続失敗 ({peer} -> {label_c}): {e}"));
-                                    return;
-                                }
-                            };
-                            ctx_c.logger.debug(format!("[TCP] 接続開始: {peer} -> {label_c}"));
-                            let (c2u, u2c) = relay_bidirectional(client_stream, upstream, ctx_c.idle_timeout, &conn_guard).await;
-                            ctx_c.logger.info(format!(
-                                "[TCP] {peer} -> {label_c} up={c2u}B down={u2c}B {:.1}ms",
-                                start.elapsed().as_secs_f64() * 1000.0
-                            ));
-                        });
-                    }
-                    Err(e) => {
-                        ctx.logger.error(format!("[TCP] accept エラー: {e}"));
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                }
-            }
-        }
+            };
+            ctx_c.logger.debug(format!("[TCP] 接続開始: {peer} -> {label_c}"));
+            let (c2u, u2c) = relay_bidirectional(client_stream, upstream, ctx_c.idle_timeout, &conn_guard).await;
+            ctx_c.logger.info(format!(
+                "[TCP] {peer} -> {label_c} up={c2u}B down={u2c}B {:.1}ms",
+                start.elapsed().as_secs_f64() * 1000.0
+            ));
+        });
     }
 }
 
@@ -210,37 +227,12 @@ pub async fn serve_sni(
     ctx: ProxyContext,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    loop {
-        tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
-                }
-            }
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((client_stream, peer)) => {
-                        if !ctx.client_filter.allow(peer.ip()) {
-                            ctx.logger.warn(format!("[SNI] 許可されていない接続元を拒否しました: {peer}"));
-                            continue;
-                        }
-                        let Some(conn_guard) = ctx.conns.try_acquire() else {
-                            ctx.logger.warn(format!("[SNI] 接続数上限または停止処理中のため拒否しました: {peer}"));
-                            continue;
-                        };
-                        let ctx_c = ctx.clone();
-                        let router_c = router.clone();
-                        tokio::spawn(async move {
-                            handle_sni_connection(client_stream, peer, router_c, ctx_c, conn_guard).await;
-                        });
-                    }
-                    Err(e) => {
-                        ctx.logger.error(format!("[SNI] accept エラー: {e}"));
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                }
-            }
-        }
+    while let Some((client_stream, peer, conn_guard)) = accept_checked(&listener, &ctx, "SNI", &mut shutdown).await {
+        let ctx_c = ctx.clone();
+        let router_c = router.clone();
+        tokio::spawn(async move {
+            handle_sni_connection(client_stream, peer, router_c, ctx_c, conn_guard).await;
+        });
     }
 }
 
@@ -363,23 +355,25 @@ async fn relay_bidirectional(
     let (mut ar, mut aw) = a.into_split();
     let (mut br, mut bw) = b.into_split();
     let activity = Arc::new(Notify::new());
+    let c2u_bytes = Arc::new(AtomicU64::new(0));
+    let u2c_bytes = Arc::new(AtomicU64::new(0));
 
     let act1 = Arc::clone(&activity);
+    let c2u_c = Arc::clone(&c2u_bytes);
     let c2u = async move {
-        let res = copy_with_activity(&mut ar, &mut bw, &act1).await;
+        let res = copy_with_activity(&mut ar, &mut bw, &act1, &c2u_c).await;
         if res.is_ok() {
             let _ = bw.shutdown().await;
         }
-        res.unwrap_or(0)
     };
 
     let act2 = Arc::clone(&activity);
+    let u2c_c = Arc::clone(&u2c_bytes);
     let u2c = async move {
-        let res = copy_with_activity(&mut br, &mut aw, &act2).await;
+        let res = copy_with_activity(&mut br, &mut aw, &act2, &u2c_c).await;
         if res.is_ok() {
             let _ = aw.shutdown().await;
         }
-        res.unwrap_or(0)
     };
 
     let idle_fut = async {
@@ -395,30 +389,33 @@ async fn relay_bidirectional(
         }
     };
 
-    let relay_fut = async { tokio::join!(c2u, u2c) };
-
     tokio::select! {
-        counts = relay_fut => counts,
-        _ = idle_fut => (0, 0),
-        _ = guard.wait_force_close() => (0, 0),
+        _ = async { tokio::join!(c2u, u2c) } => {}
+        _ = idle_fut => {}
+        _ = guard.wait_force_close() => {}
     }
+    (c2u_bytes.load(Ordering::Relaxed), u2c_bytes.load(Ordering::Relaxed))
 }
 
-async fn copy_with_activity<R, W>(reader: &mut R, writer: &mut W, activity: &Notify) -> std::io::Result<u64>
+async fn copy_with_activity<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    activity: &Notify,
+    counter: &AtomicU64,
+) -> std::io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut buf = vec![0u8; RELAY_BUF_SIZE];
-    let mut total = 0u64;
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
-            return Ok(total);
+            return Ok(());
         }
         activity.notify_waiters();
         writer.write_all(&buf[..n]).await?;
         activity.notify_waiters();
-        total += n as u64;
+        counter.fetch_add(n as u64, Ordering::Relaxed);
     }
 }

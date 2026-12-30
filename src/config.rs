@@ -311,14 +311,13 @@ fn parse_u64(name: &str, raw: &str, def: u64, min: u64, max: u64) -> Result<u64,
             Err(format!("{name} が未設定です ({min} 以上 {max} 以下の整数を指定してください)"))
         };
     }
+    let invalid = || format!("{name} が不正です: {text:?} ({min} 以上 {max} 以下の整数を指定してください)");
     if text.starts_with('+') || text.starts_with('-') || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("{name} が不正です: {text:?} ({min} 以上 {max} 以下の整数を指定してください)"));
+        return Err(invalid());
     }
-    let v = text
-        .parse::<u64>()
-        .map_err(|_| format!("{name} が不正です: {text:?} ({min} 以上 {max} 以下の整数を指定してください)"))?;
+    let v = text.parse::<u64>().map_err(|_| invalid())?;
     if v < min || v > max {
-        return Err(format!("{name} が不正です: {text:?} ({min} 以上 {max} 以下の整数を指定してください)"));
+        return Err(invalid());
     }
     Ok(v)
 }

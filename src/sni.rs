@@ -11,88 +11,99 @@ pub enum SniResult {
 
 /// TLS レコード先頭バイト列から ClientHello の SNI 拡張 (type=0x0000, name_type=0x00) を解析する。
 pub fn parse_client_hello_sni(data: &[u8]) -> SniResult {
+    let body = match extract_handshake_record(data) {
+        Ok(b) => b,
+        Err(res) => return res,
+    };
+    let Some(extensions) = extract_client_hello_extensions(body) else {
+        return SniResult::NotTls;
+    };
+    find_server_name_in_extensions(extensions)
+}
+
+fn extract_handshake_record(data: &[u8]) -> Result<&[u8], SniResult> {
     // TLS record header: 5 bytes [content_type(1), major(1), minor(1), length(2)]
     if data.is_empty() {
-        return SniResult::NeedMore;
+        return Err(SniResult::NeedMore);
     }
     // Handshake record type = 0x16
     if data[0] != 0x16 {
-        return SniResult::NotTls;
+        return Err(SniResult::NotTls);
     }
     if data.len() < 5 {
-        return SniResult::NeedMore;
+        return Err(SniResult::NeedMore);
     }
     // TLS 1.x record major version = 0x03
     if data[1] != 0x03 {
-        return SniResult::NotTls;
+        return Err(SniResult::NotTls);
     }
     let record_len = u16::from_be_bytes([data[3], data[4]]) as usize;
     if record_len == 0 || record_len > 16 * 1024 + 2048 {
-        return SniResult::NotTls;
+        return Err(SniResult::NotTls);
     }
     let total_needed = 5 + record_len;
     if data.len() < total_needed {
-        return SniResult::NeedMore;
+        return Err(SniResult::NeedMore);
     }
+    Ok(&data[5..total_needed])
+}
 
-    let body = &data[5..total_needed];
+fn extract_client_hello_extensions(body: &[u8]) -> Option<&[u8]> {
     // Handshake header: msg_type(1)=0x01 (ClientHello), length(3)
     if body.len() < 4 || body[0] != 0x01 {
-        return SniResult::NotTls;
+        return None;
     }
     let hs_len = ((body[1] as usize) << 16) | ((body[2] as usize) << 8) | (body[3] as usize);
     let end = 4 + hs_len;
     if body.len() < end {
-        return SniResult::NotTls;
+        return None;
     }
     let mut pos = 4;
 
     // client_version (2) + random (32)
-    if pos + 34 > end {
-        return SniResult::NotTls;
-    }
     pos += 34;
-
+    if pos >= end {
+        return None;
+    }
     // session_id (1-byte length + bytes)
-    let Some(sid_len) = body.get(pos).copied().map(usize::from) else {
-        return SniResult::NotTls;
-    };
+    let sid_len = body[pos] as usize;
     pos += 1 + sid_len;
     if pos + 2 > end {
-        return SniResult::NotTls;
+        return None;
     }
-
     // cipher_suites (2-byte length + bytes)
     let cs_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2 + cs_len;
     if pos + 1 > end {
-        return SniResult::NotTls;
+        return None;
     }
-
     // compression_methods (1-byte length + bytes)
     let comp_len = body[pos] as usize;
     pos += 1 + comp_len;
     if pos + 2 > end {
-        return SniResult::NotTls;
+        return None;
     }
-
-    // extensions (2-byte length + list of [type(2), len(2), data])
+    // extensions (2-byte length + list)
     let ext_total = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2;
     let ext_end = pos + ext_total;
     if ext_end > end {
-        return SniResult::NotTls;
+        return None;
     }
+    Some(&body[pos..ext_end])
+}
 
-    while pos + 4 <= ext_end {
-        let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
-        let ext_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+fn find_server_name_in_extensions(extensions: &[u8]) -> SniResult {
+    let mut pos = 0;
+    while pos + 4 <= extensions.len() {
+        let ext_type = u16::from_be_bytes([extensions[pos], extensions[pos + 1]]);
+        let ext_len = u16::from_be_bytes([extensions[pos + 2], extensions[pos + 3]]) as usize;
         pos += 4;
-        if pos + ext_len > ext_end {
+        if pos + ext_len > extensions.len() {
             return SniResult::NotTls;
         }
         if ext_type == 0x0000 {
-            return parse_server_name_ext(&body[pos..pos + ext_len]);
+            return parse_server_name_ext(&extensions[pos..pos + ext_len]);
         }
         pos += ext_len;
     }
