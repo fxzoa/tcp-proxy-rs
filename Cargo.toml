@@ -1,0 +1,23 @@
+[package]
+name = "tcp-proxy-rs"
+version = "0.1.0"
+edition = "2021"
+description = "L4 TCP forward proxy with multi-rule routing, TLS SNI passthrough, SSRF guard, and graceful shutdown"
+license = "MIT"
+
+[lib]
+name = "tcp_proxy_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tcp-proxy-rs"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "signal", "sync"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,33 @@
+[Unit]
+Description=Rust L4 TCP Forward Proxy Service
+After=network.target
+
+[Service]
+Type=simple
+User=ec2-user
+WorkingDirectory=/opt/tcp-proxy-rs
+EnvironmentFile=-/etc/default/tcp-proxy-rs
+ExecStart=/opt/tcp-proxy-rs/tcp-proxy-rs
+Restart=always
+RestartSec=5s
+TimeoutStopSec=30s
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6
+
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
