@@ -114,68 +114,8 @@ impl Config {
             Level::Info,
         );
 
-        let mut rules = Vec::new();
-        let rules_raw = get("RULES");
-        if !rules_raw.trim().is_empty() {
-            match parse_forward_rules(&rules_raw) {
-                Ok(parsed) => rules.extend(parsed),
-                Err(e) => errs.push(format!("RULES が不正です: {e}")),
-            }
-        }
-
-        let target_host = get("TARGET_HOST").trim().to_owned();
-        let target_port_raw = get("TARGET_PORT").trim().to_owned();
-        if !target_host.is_empty() || !target_port_raw.is_empty() {
-            if target_host.is_empty() {
-                errs.push("TARGET_PORT が指定されていますが TARGET_HOST が未設定です".to_owned());
-            } else {
-                let target_port = collect(
-                    &mut errs,
-                    parse_u64("TARGET_PORT", &target_port_raw, 0, 1, MAX_PORT),
-                    0,
-                ) as u16;
-                if target_port > 0 {
-                    rules.push(ForwardRule {
-                        listen: default_listen.clone(),
-                        target_host,
-                        target_port,
-                    });
-                }
-            }
-        }
-
-        let sni_routes_raw = get("SNI_ROUTES");
-        let sni_default_raw = get("SNI_DEFAULT_TARGET").trim().to_owned();
-        let mut sni: Option<SniConfig> = None;
-        if !sni_routes_raw.trim().is_empty() || !sni_default_raw.is_empty() {
-            let routes = if sni_routes_raw.trim().is_empty() {
-                Vec::new()
-            } else {
-                match parse_sni_routes(&sni_routes_raw) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        errs.push(format!("SNI_ROUTES が不正です: {e}"));
-                        Vec::new()
-                    }
-                }
-            };
-            let default_target = if sni_default_raw.is_empty() {
-                None
-            } else {
-                match split_host_port(&sni_default_raw) {
-                    Ok(_) => Some(sni_default_raw),
-                    Err(e) => {
-                        errs.push(format!("SNI_DEFAULT_TARGET が不正です: {e}"));
-                        None
-                    }
-                }
-            };
-            sni = Some(SniConfig {
-                listen: default_listen,
-                routes,
-                default_target,
-            });
-        }
+        let rules = parse_forward_section(&get, &default_listen, &mut errs);
+        let sni = parse_sni_section(&get, &default_listen, &mut errs);
 
         if rules.is_empty() && sni.is_none() {
             errs.push(
@@ -228,22 +168,102 @@ pub fn split_host_port(addr: &str) -> Result<(String, u16), String> {
     Ok((host.to_owned(), port))
 }
 
-fn parse_forward_rules(raw: &str) -> Result<Vec<ForwardRule>, String> {
+fn parse_forward_section<F>(get: &F, default_listen: &str, errs: &mut Vec<String>) -> Vec<ForwardRule>
+where
+    F: Fn(&str) -> String,
+{
+    let mut rules = Vec::new();
+    let rules_raw = get("RULES");
+    if !rules_raw.trim().is_empty() {
+        match parse_forward_rules(&rules_raw) {
+            Ok(parsed) => rules.extend(parsed),
+            Err(e) => errs.push(format!("RULES が不正です: {e}")),
+        }
+    }
+
+    let target_host = get("TARGET_HOST").trim().to_owned();
+    let target_port_raw = get("TARGET_PORT").trim().to_owned();
+    if !target_host.is_empty() || !target_port_raw.is_empty() {
+        if target_host.is_empty() {
+            errs.push("TARGET_PORT が指定されていますが TARGET_HOST が未設定です".to_owned());
+        } else {
+            let target_port = collect(
+                errs,
+                parse_u64("TARGET_PORT", &target_port_raw, 0, 1, MAX_PORT),
+                0,
+            ) as u16;
+            if target_port > 0 {
+                rules.push(ForwardRule {
+                    listen: default_listen.to_owned(),
+                    target_host,
+                    target_port,
+                });
+            }
+        }
+    }
+    rules
+}
+
+fn parse_sni_section<F>(get: &F, default_listen: &str, errs: &mut Vec<String>) -> Option<SniConfig>
+where
+    F: Fn(&str) -> String,
+{
+    let sni_routes_raw = get("SNI_ROUTES");
+    let sni_default_raw = get("SNI_DEFAULT_TARGET").trim().to_owned();
+    if sni_routes_raw.trim().is_empty() && sni_default_raw.is_empty() {
+        return None;
+    }
+    let routes = if sni_routes_raw.trim().is_empty() {
+        Vec::new()
+    } else {
+        match parse_sni_routes(&sni_routes_raw) {
+            Ok(r) => r,
+            Err(e) => {
+                errs.push(format!("SNI_ROUTES が不正です: {e}"));
+                Vec::new()
+            }
+        }
+    };
+    let default_target = if sni_default_raw.is_empty() {
+        None
+    } else {
+        match split_host_port(&sni_default_raw) {
+            Ok(_) => Some(sni_default_raw),
+            Err(e) => {
+                errs.push(format!("SNI_DEFAULT_TARGET が不正です: {e}"));
+                None
+            }
+        }
+    };
+    Some(SniConfig {
+        listen: default_listen.to_owned(),
+        routes,
+        default_target,
+    })
+}
+
+fn parse_kv_entries(raw: &str, expected_fmt: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for entry in raw.split([',', ';']) {
         let item = entry.trim();
         if item.is_empty() {
             continue;
         }
-        let (listen, target) = item
+        let (key, val) = item
             .split_once('=')
-            .ok_or_else(|| format!("{item:?} は listen=target 形式ではありません"))?;
-        let listen = listen.trim();
-        let target = target.trim();
-        split_host_port(listen)?;
-        let (target_host, target_port) = split_host_port(target)?;
+            .ok_or_else(|| format!("{item:?} は {expected_fmt} 形式ではありません"))?;
+        out.push((key.trim().to_owned(), val.trim().to_owned()));
+    }
+    Ok(out)
+}
+
+fn parse_forward_rules(raw: &str) -> Result<Vec<ForwardRule>, String> {
+    let mut out = Vec::new();
+    for (listen, target) in parse_kv_entries(raw, "listen=target")? {
+        split_host_port(&listen)?;
+        let (target_host, target_port) = split_host_port(&target)?;
         out.push(ForwardRule {
-            listen: listen.to_owned(),
+            listen,
             target_host,
             target_port,
         });
@@ -253,21 +273,13 @@ fn parse_forward_rules(raw: &str) -> Result<Vec<ForwardRule>, String> {
 
 fn parse_sni_routes(raw: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
-    for entry in raw.split([',', ';']) {
-        let item = entry.trim();
-        if item.is_empty() {
-            continue;
-        }
-        let (pattern, target) = item
-            .split_once('=')
-            .ok_or_else(|| format!("{item:?} は hostname=target_host:port 形式ではありません"))?;
-        let pattern = pattern.trim().to_ascii_lowercase();
-        let target = target.trim();
+    for (pattern, target) in parse_kv_entries(raw, "hostname=target_host:port")? {
+        let pattern = pattern.to_ascii_lowercase();
         if pattern.is_empty() {
-            return Err(format!("ホスト名が空です: {item:?}"));
+            return Err(format!("ホスト名が空です (target={target:?})"));
         }
-        split_host_port(target)?;
-        out.push((pattern, target.to_owned()));
+        split_host_port(&target)?;
+        out.push((pattern, target));
     }
     Ok(out)
 }

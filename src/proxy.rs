@@ -219,7 +219,7 @@ pub async fn serve_sni(
             }
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((mut client_stream, peer)) => {
+                    Ok((client_stream, peer)) => {
                         if !ctx.client_filter.allow(peer.ip()) {
                             ctx.logger.warn(format!("[SNI] 許可されていない接続元を拒否しました: {peer}"));
                             continue;
@@ -231,46 +231,7 @@ pub async fn serve_sni(
                         let ctx_c = ctx.clone();
                         let router_c = router.clone();
                         tokio::spawn(async move {
-                            let start = Instant::now();
-                            let _ = client_stream.set_nodelay(true);
-                            let (prefix, sni_name) = match read_sni_prefix(&mut client_stream).await {
-                                Ok(res) => res,
-                                Err(e) => {
-                                    ctx_c.logger.debug(format!("[SNI] 先頭データ読込失敗 ({peer}): {e}"));
-                                    return;
-                                }
-                            };
-                            let Some(target) = router_c.resolve(sni_name.as_deref()) else {
-                                ctx_c.logger.warn(format!(
-                                    "[SNI] ルート未一致のため切断しました ({peer}, sni={:?})",
-                                    sni_name
-                                ));
-                                return;
-                            };
-                            let Ok((target_host, target_port)) = split_host_port(target) else {
-                                ctx_c.logger.error(format!("[SNI] 不正なターゲット定義: {target}"));
-                                return;
-                            };
-                            let mut upstream = match ctx_c.guard.connect_tcp(&target_host, target_port).await {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    ctx_c.logger.warn(format!("[SNI] 宛先接続失敗 ({peer} -> {target}): {e}"));
-                                    return;
-                                }
-                            };
-                            if !prefix.is_empty() {
-                                if let Err(e) = upstream.write_all(&prefix).await {
-                                    ctx_c.logger.warn(format!("[SNI] ClientHello 転送失敗 ({peer} -> {target}): {e}"));
-                                    return;
-                                }
-                            }
-                            let (c2u, u2c) = relay_bidirectional(client_stream, upstream, ctx_c.idle_timeout, &conn_guard).await;
-                            ctx_c.logger.info(format!(
-                                "[SNI] {peer} sni={} -> {target} up={}B down={u2c}B {:.1}ms",
-                                sni_name.as_deref().unwrap_or("-"),
-                                c2u + prefix.len() as u64,
-                                start.elapsed().as_secs_f64() * 1000.0
-                            ));
+                            handle_sni_connection(client_stream, peer, router_c, ctx_c, conn_guard).await;
                         });
                     }
                     Err(e) => {
@@ -281,6 +242,55 @@ pub async fn serve_sni(
             }
         }
     }
+}
+
+async fn handle_sni_connection(
+    mut client_stream: TcpStream,
+    peer: std::net::SocketAddr,
+    router: SniRouter,
+    ctx: ProxyContext,
+    conn_guard: ConnGuard,
+) {
+    let start = Instant::now();
+    let _ = client_stream.set_nodelay(true);
+    let (prefix, sni_name) = match read_sni_prefix(&mut client_stream).await {
+        Ok(res) => res,
+        Err(e) => {
+            ctx.logger.debug(format!("[SNI] 先頭データ読込失敗 ({peer}): {e}"));
+            return;
+        }
+    };
+    let Some(target) = router.resolve(sni_name.as_deref()) else {
+        ctx.logger.warn(format!(
+            "[SNI] ルート未一致のため切断しました ({peer}, sni={:?})",
+            sni_name
+        ));
+        return;
+    };
+    let Ok((target_host, target_port)) = split_host_port(target) else {
+        ctx.logger.error(format!("[SNI] 不正なターゲット定義: {target}"));
+        return;
+    };
+    let mut upstream = match ctx.guard.connect_tcp(&target_host, target_port).await {
+        Ok(s) => s,
+        Err(e) => {
+            ctx.logger.warn(format!("[SNI] 宛先接続失敗 ({peer} -> {target}): {e}"));
+            return;
+        }
+    };
+    if !prefix.is_empty() {
+        if let Err(e) = upstream.write_all(&prefix).await {
+            ctx.logger.warn(format!("[SNI] ClientHello 転送失敗 ({peer} -> {target}): {e}"));
+            return;
+        }
+    }
+    let (c2u, u2c) = relay_bidirectional(client_stream, upstream, ctx.idle_timeout, &conn_guard).await;
+    ctx.logger.info(format!(
+        "[SNI] {peer} sni={} -> {target} up={}B down={u2c}B {:.1}ms",
+        sni_name.as_deref().unwrap_or("-"),
+        c2u + prefix.len() as u64,
+        start.elapsed().as_secs_f64() * 1000.0
+    ));
 }
 
 async fn read_sni_prefix(stream: &mut TcpStream) -> std::io::Result<(Vec<u8>, Option<String>)> {
